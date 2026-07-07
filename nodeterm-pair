@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# nodeterm-pair — host side of the iOS app's Easy Pair flow.
+#
+# Usage:  nodeterm-pair host setup
+#
+# What it does:
+#   1. Generates a one-time token and starts a tiny HTTP listener on a
+#      random high port (LAN only, single request, 2-minute timeout).
+#   2. Prints a QR code in the terminal encoding JSON:
+#        {v, host, port, user, token, pairPort, nodeterm, name}
+#   3. The phone scans it, generates an Ed25519 keypair on-device, and
+#      POSTs {token, publicKey} back. The script verifies the token,
+#      appends the key to ~/.ssh/authorized_keys, and exits.
+#
+# The private key never leaves the phone; nothing secret is in the QR
+# except the one-time pairing token.
+set -euo pipefail
+
+MODE="${1:-}"; ACTION="${2:-}"
+if [[ "$MODE" != "host" || "$ACTION" != "setup" ]]; then
+  echo "usage: nodeterm-pair host setup" >&2
+  exit 64
+fi
+
+need() { command -v "$1" >/dev/null 2>&1 || { echo "error: '$1' is required" >&2; exit 69; }; }
+need python3
+
+# --- Figure out how the phone should reach this machine -------------------
+if [[ "$(uname)" == "Darwin" ]]; then
+  HOST_IP=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo "")
+  MACHINE_NAME=$(scutil --get ComputerName 2>/dev/null || hostname -s)
+  # Make sure Remote Login is on.
+  if ! sudo -n systemsetup -getremotelogin 2>/dev/null | grep -qi on; then
+    echo "note: if pairing fails, enable Remote Login in System Settings → General → Sharing." >&2
+  fi
+else
+  HOST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+  MACHINE_NAME=$(hostname -s)
+fi
+[[ -n "$HOST_IP" ]] || { echo "error: couldn't detect a LAN IP" >&2; exit 68; }
+
+SSH_PORT=22
+TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+NODETERM="false"
+[[ -d "$HOME/Library/Application Support/nodeterm" || -d "$HOME/.config/nodeterm" ]] && NODETERM="true"
+
+# --- One-shot pairing listener + QR, all in python3 (stdlib only) ---------
+export PAIR_TOKEN="$TOKEN" PAIR_HOST="$HOST_IP" PAIR_USER="$USER" \
+       PAIR_SSH_PORT="$SSH_PORT" PAIR_NODETERM="$NODETERM" PAIR_NAME="$MACHINE_NAME"
+
+python3 - <<'PY'
+import json, os, sys, socket, subprocess
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+token = os.environ["PAIR_TOKEN"]
+payload = {
+    "v": 1,
+    "host": os.environ["PAIR_HOST"],
+    "port": int(os.environ["PAIR_SSH_PORT"]),
+    "user": os.environ["PAIR_USER"],
+    "token": token,
+    "pairPort": 0,  # filled in below
+    "nodeterm": os.environ["PAIR_NODETERM"] == "true",
+    "name": os.environ["PAIR_NAME"],
+}
+
+server = HTTPServer(("0.0.0.0", 0), BaseHTTPRequestHandler)
+payload["pairPort"] = server.server_address[1]
+qr_text = json.dumps(payload, separators=(",", ":"))
+
+def print_qr(text):
+    try:
+        import qrcode  # pip install qrcode — optional nicety
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(text)
+        qr.make()
+        qr.print_ascii(invert=True)
+        return
+    except ImportError:
+        pass
+    # Fallback: try the `qrencode` binary, else print the JSON to paste.
+    try:
+        subprocess.run(["qrencode", "-t", "ANSIUTF8", text], check=True)
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        print("(install `qrencode` or `pip install qrcode` for an inline QR)")
+        print("Manual payload — use 'Bring your own SSH' instead:")
+        print(text)
+
+class Handler(BaseHTTPRequestHandler):
+    ok = False
+    def log_message(self, *args): pass
+    def do_POST(self):
+        if self.path != "/pair":
+            self.send_error(404); return
+        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            body = json.loads(self.rfile.read(length))
+        except json.JSONDecodeError:
+            self.send_error(400, "bad json"); return
+        if body.get("token") != token:
+            self.send_error(403, "bad token"); return
+        key = body.get("publicKey", "").strip()
+        if not key.startswith("ssh-ed25519 "):
+            self.send_error(400, "unexpected key type"); return
+        ssh_dir = os.path.expanduser("~/.ssh")
+        os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+        auth = os.path.join(ssh_dir, "authorized_keys")
+        with open(auth, "a") as f:
+            f.write(key + "\n")
+        os.chmod(auth, 0o600)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"ok": True}).encode())
+        Handler.ok = True
+
+server.RequestHandlerClass = Handler
+server.timeout = 120
+
+print()
+print("  Scan this QR with the nodeterm iOS app (Easy Pair):")
+print()
+print_qr(qr_text)
+print()
+print("  Waiting for your phone (2 min)…")
+
+server.handle_request()
+if Handler.ok:
+    print("  ✓ Paired. Your phone can now connect with its own key.")
+else:
+    print("  ✗ Pairing timed out or failed. Run the command again to retry.")
+    sys.exit(1)
+PY
