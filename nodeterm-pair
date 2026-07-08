@@ -42,7 +42,7 @@ fi
 SSH_PORT=22
 TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
 NODETERM="false"
-[[ -d "$HOME/Library/Application Support/nodeterm" || -d "$HOME/.config/nodeterm" ]] && NODETERM="true"
+[[ -d "$HOME/Library/Application Support/node-terminal" || -d "$HOME/.config/node-terminal" ]] && NODETERM="true"
 
 # --- One-shot pairing listener + QR, all in python3 (stdlib only) ---------
 export PAIR_TOKEN="$TOKEN" PAIR_HOST="$HOST_IP" PAIR_USER="$USER" \
